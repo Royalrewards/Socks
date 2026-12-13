@@ -1,5 +1,10 @@
 name: Build from zip
-on: workflow_dispatch
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ["Shelter-aosp-improved.zip", ".github/workflows/build-from-zip.yml"]
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -9,60 +14,62 @@ jobs:
       - name: Unzip the project
         run: |
           set -e
-          Z=$(ls -1 *.zip | head -1)
-          echo "Using $Z"
-          mkdir work
-          unzip -q "$Z" -d work
-          P=$(find work -maxdepth 3 -name gradlew -printf '%h\n' | head -1)
-          [ -n "$P" ] || { echo "gradlew not found inside the zip"; exit 1; }
-          echo "PROJ=$GITHUB_WORKSPACE/$P" >> "$GITHUB_ENV"
+          ZIP=$(ls Shelter-aosp-improved.zip 2>/dev/null || ls *.zip | head -n1)
+          echo "Using $ZIP"
+          mkdir -p work && unzip -q -o "$ZIP" -d work
+          GW=$(find work -maxdepth 3 -name gradlew | head -n1)
+          [ -n "$GW" ] || { echo "gradlew not found inside the zip"; exit 1; }
+          PROJECT_DIR=$(dirname "$GW")
+          chmod +x "$GW"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Rebuild native libraries with the NDK
+      # The SetupWizardLibrary git submodule is not stored in a zip, so fetch it (URL from .gitmodules).
+      - name: Fetch SetupWizardLibrary submodule
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
-          cd "$PROJ"
-          "$ANDROID_NDK_LATEST_HOME/ndk-build" -C app/src/main NDK_PROJECT_PATH=. \
-            APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk \
-            NDK_LIBS_OUT="$RUNNER_TEMP/libs" NDK_OUT="$RUNNER_TEMP/obj" -j4
-          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
-            for n in tun2socks pdnsd; do
-              [ -f "$RUNNER_TEMP/libs/$abi/$n" ] || { echo "missing $abi/$n"; exit 1; }
-              mv "$RUNNER_TEMP/libs/$abi/$n" "$RUNNER_TEMP/libs/$abi/lib$n.so"
-            done
-            [ -f "$RUNNER_TEMP/libs/$abi/libsystem.so" ] || { echo "missing $abi/libsystem.so"; exit 1; }
-            cp "$RUNNER_TEMP/libs/$abi/"lib{tun2socks,pdnsd,system}.so "app/src/main/jniLibs/$abi/"
-          done
-          sha256sum app/src/main/jniLibs/*/*.so | sort -k2 > docs/NATIVE_LIBS.sha256
-          cat docs/NATIVE_LIBS.sha256
+          if [ ! -f libs/SetupWizardLibrary/library/standalone.gradle ]; then
+            rm -rf libs/SetupWizardLibrary
+            git clone --depth 1 https://gitea.angry.im/PeterCxy/SetupWizardLibrary.git libs/SetupWizardLibrary
+          fi
+          test -f libs/SetupWizardLibrary/library/standalone.gradle
+
+      # Shelter has no native code; only run ndk-build if a jni/Android.mk really exists.
+      - name: Rebuild native libraries with the NDK (only if present)
+        working-directory: ${{ env.PROJECT_DIR }}/app/src/main
+        run: |
+          if [ -f jni/Android.mk ]; then
+            "$ANDROID_NDK_ROOT/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk APP_PLATFORM=android-24
+          else
+            echo "No jni/Android.mk - nothing to rebuild, skipping."
+          fi
 
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
+        with:
+          distribution: temurin
+          java-version: "17"
 
       - name: Host tests and static checks (do not stop the build)
         continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}/aosp
         run: |
-          cd "$PROJ"
-          sh tests/run.sh && sh tests/audit.sh && sh tests/compat_check.sh
+          for t in tests/test_*.py; do python3 "$t" || exit 1; done
 
       - name: Accept Android SDK licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
 
       - name: Build debug APK (retries on Maven 429)
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          cd "$PROJ"
-          for i in 1 2 3 4 5; do
-            echo "Attempt $i"
-            if sh gradlew assembleDebug --no-daemon; then exit 0; fi
-            sleep $((i * 30))
+          for i in 1 2 3; do
+            ./gradlew --no-daemon assembleDebug && exit 0
+            echo "attempt $i failed, retrying in 30s"; sleep 30
           done
           exit 1
 
       - uses: actions/upload-artifact@v4
         with:
-          name: socksdroid-apk
-          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/*.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-libs
-          path: ${{ env.PROJ }}/app/src/main/jniLibs
+          name: shelter-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
           
