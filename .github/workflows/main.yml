@@ -1,0 +1,63 @@
+name: Build from zip
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip the project
+        run: |
+          set -e
+          Z=$(ls -1 *.zip | head -1)
+          echo "Using $Z"
+          mkdir work
+          unzip -q "$Z" -d work
+          P=$(find work -maxdepth 3 -name gradlew -printf '%h\n' | head -1)
+          [ -n "$P" ] || { echo "gradlew not found inside the zip"; exit 1; }
+          echo "PROJ=$GITHUB_WORKSPACE/$P" >> "$GITHUB_ENV"
+
+      - name: Rebuild native libraries with the NDK
+        run: |
+          set -e
+          cd "$PROJ"
+          "$ANDROID_NDK_LATEST_HOME/ndk-build" -C app/src/main NDK_PROJECT_PATH=. \
+            APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk \
+            NDK_LIBS_OUT="$RUNNER_TEMP/libs" NDK_OUT="$RUNNER_TEMP/obj" -j4
+          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+            for n in tun2socks pdnsd; do
+              [ -f "$RUNNER_TEMP/libs/$abi/$n" ] || { echo "missing $abi/$n"; exit 1; }
+              mv "$RUNNER_TEMP/libs/$abi/$n" "$RUNNER_TEMP/libs/$abi/lib$n.so"
+            done
+            [ -f "$RUNNER_TEMP/libs/$abi/libsystem.so" ] || { echo "missing $abi/libsystem.so"; exit 1; }
+            cp "$RUNNER_TEMP/libs/$abi/"lib{tun2socks,pdnsd,system}.so "app/src/main/jniLibs/$abi/"
+          done
+          sha256sum app/src/main/jniLibs/*/*.so | sort -k2 > docs/NATIVE_LIBS.sha256
+          cat docs/NATIVE_LIBS.sha256
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+
+      - name: Host tests and static checks (do not stop the build)
+        continue-on-error: true
+        run: |
+          cd "$PROJ"
+          sh tests/run.sh && sh tests/audit.sh && sh tests/compat_check.sh
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build debug APK
+        run: |
+          cd "$PROJ"
+          sh gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: socksdroid-apk
+          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-libs
+          path: ${{ env.PROJ }}/app/src/main/jniLibs
+          
