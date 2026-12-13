@@ -47,10 +47,15 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - name: Build debug APK
+      - name: Build debug APK (retries on Maven 429)
         run: |
           cd "$PROJ"
-          sh gradlew assembleDebug --no-daemon
+          for i in 1 2 3 4 5; do
+            echo "Attempt $i"
+            if sh gradlew assembleDebug --no-daemon; then exit 0; fi
+            sleep $((i * 30))
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
